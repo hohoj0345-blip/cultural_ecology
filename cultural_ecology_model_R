@@ -1,0 +1,878 @@
+
+library(dplyr)
+library(ggplot2)
+library(dbscan)
+# ============================================================
+# 1. PARAMETERS
+# ============================================================
+
+n_agents <- 1000
+n_tribes_init <- 5
+n_steps <- 300
+
+# Alignment
+lambda_base <- 0.12
+
+# External diffusion
+lambda_out <- 0.03
+
+# Cross-tribe contact probability
+p_external <- 0.08
+
+# Continuous cultural drift
+noise_sd <- 0.08
+
+# Initial tolerance radius
+base_e <- 0.75
+
+# Purity spiral strength
+k_e <- 0.08
+
+# Reopening / recruitment pressure
+k_r <- 0.035
+
+# New tribe creation threshold
+min_cluster_size <- 8
+
+# Merge threshold
+merge_threshold <- 0.93
+
+# Shock dynamics
+shock_interval <- 30
+shock_fraction <- 0.20
+shock_sd <- 0.90
+
+# ============================================================
+# 2. INITIAL AGENTS
+# ============================================================
+
+n1 <- floor(n_agents / 2)
+n2 <- n_agents - n1
+
+agents <- data.frame(
+  id = 1:n_agents,
+  
+  tribe = sample(
+    1:n_tribes_init,
+    n_agents,
+    replace = TRUE
+  ),
+  
+  x = c(
+    rnorm(n1, -2, 0.8),
+    rnorm(n2, 2, 0.8)
+  )
+)
+
+# ============================================================
+# 3. INITIAL TRIBES
+# ============================================================
+
+tribes <- data.frame(
+  tribe = unique(agents$tribe),
+  
+  e = runif(
+    n_tribes_init,
+    0.65,
+    0.90
+  ),
+  
+  C = runif(
+    n_tribes_init,
+    0.8,
+    1.2
+  )
+)
+
+# ============================================================
+# 4. HELPER FUNCTIONS
+# ============================================================
+
+# ------------------------------------------------------------
+# Tribe statistics
+# ------------------------------------------------------------
+
+compute_tribe_stats <- function(
+    agents,
+    tribes
+) {
+  
+  stats <- agents %>%
+    filter(!is.na(tribe)) %>%
+    filter(!is.na(x)) %>%
+    group_by(tribe) %>%
+    summarise(
+      N = n(),
+      mean_x = mean(x, na.rm = TRUE),
+      sigma = sd(x, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  stats <- left_join(
+    stats,
+    tribes,
+    by = "tribe"
+  )
+  
+  stats <- stats %>%
+    distinct(tribe, .keep_all = TRUE)
+  
+  # avoid frozen sigma
+  stats$sigma[
+    is.na(stats$sigma)
+  ] <- noise_sd
+  
+  stats$sigma <-
+    pmax(
+      stats$sigma,
+      noise_sd
+    )
+  
+  stats$mean_x[
+    is.na(stats$mean_x)
+  ] <- 0
+  
+  # normative deviation rate
+  stats$delta <-
+    2 * pnorm(
+      -stats$e / stats$sigma
+    )
+  
+  stats$alienated_expected <-
+    stats$N * stats$delta
+  
+  return(stats)
+}
+
+# ------------------------------------------------------------
+# Internal alignment
+# Larger tribes align more slowly
+# ------------------------------------------------------------
+
+alignment_step <- function(
+    agents,
+    stats
+) {
+  
+  agents <- left_join(
+    agents,
+    
+    stats %>%
+      select(
+        tribe,
+        mean_x,
+        N
+      ),
+    
+    by = "tribe"
+  )
+  
+  agents$lambda <-
+    lambda_base /
+    sqrt(agents$N)
+  
+  agents$x <-
+    agents$x +
+    agents$lambda *
+    (agents$mean_x - agents$x)
+  
+  agents$lambda <- NULL
+  agents$mean_x <- NULL
+  agents$N <- NULL
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# External diffusion
+# ------------------------------------------------------------
+
+external_diffusion_step <- function(
+    agents,
+    stats
+) {
+  
+  active_ids <-
+    which(
+      runif(nrow(agents)) <
+        p_external
+    )
+  
+  for(i in active_ids) {
+    
+    my_tribe <- agents$tribe[i]
+    
+    other_tribes <-
+      stats$tribe[
+        stats$tribe != my_tribe
+      ]
+    
+    if(length(other_tribes) == 0)
+      next
+    
+    target_tribe <-
+      sample(other_tribes, 1)
+    
+    target_mean <- stats %>%
+      filter(
+        tribe == target_tribe
+      ) %>%
+      slice(1) %>%
+      pull(mean_x)
+    
+    if(length(target_mean) == 0)
+      next
+    
+    if(any(is.na(target_mean)))
+      next
+    
+    agents$x[i] <-
+      agents$x[i] +
+      lambda_out *
+      (target_mean - agents$x[i])
+  }
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# Continuous cultural drift
+# ------------------------------------------------------------
+
+noise_step <- function(agents) {
+  
+  agents$x <-
+    agents$x +
+    rnorm(
+      nrow(agents),
+      0,
+      noise_sd
+    )
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# Shock events
+# ------------------------------------------------------------
+
+shock_event <- function(
+    agents,
+    step
+) {
+  
+  if(step %% shock_interval != 0)
+    return(agents)
+  
+  affected_n <-
+    round(
+      shock_fraction *
+        nrow(agents)
+    )
+  
+  affected_ids <-
+    sample(
+      agents$id,
+      affected_n
+    )
+  
+  agents$x[
+    agents$id %in% affected_ids
+  ] <-
+    agents$x[
+      agents$id %in% affected_ids
+    ] +
+    rnorm(
+      affected_n,
+      0,
+      shock_sd
+    )
+  
+  cat(
+    "\nSHOCK EVENT at step",
+    step,
+    "\n\n"
+  )
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# Alienation detection
+# ------------------------------------------------------------
+
+alienation_step <- function(
+    agents,
+    stats
+) {
+  
+  agents <- left_join(
+    agents,
+    
+    stats %>%
+      select(
+        tribe,
+        mean_x,
+        e
+      ),
+    
+    by = "tribe"
+  )
+  
+  agents$alienated <-
+    abs(
+      agents$x -
+        agents$mean_x
+    ) > agents$e
+  
+  agents$mean_x <- NULL
+  agents$e <- NULL
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# Emigration
+# ------------------------------------------------------------
+
+emigration_step <- function(
+    agents
+) {
+  
+  agents$tribe[
+    agents$alienated
+  ] <- NA
+  
+  return(agents)
+}
+
+# ------------------------------------------------------------
+# New tribe formation
+# ------------------------------------------------------------
+
+create_new_tribes <- function(
+    agents,
+    tribes
+) {
+  
+  outsiders <- agents %>%
+    filter(is.na(tribe)) %>%
+    filter(!is.na(x))
+  
+  if(nrow(outsiders) <
+     min_cluster_size) {
+    
+    return(list(
+      agents = agents,
+      tribes = tribes
+    ))
+  }
+  
+  clustering <- dbscan(
+    matrix(
+      outsiders$x,
+      ncol = 1
+    ),
+    
+    eps = 0.55,
+    
+    minPts =
+      min_cluster_size
+  )
+  
+  outsiders$cluster <-
+    clustering$cluster
+  
+  valid_clusters <-
+    unique(
+      outsiders$cluster[
+        outsiders$cluster != 0
+      ]
+    )
+  
+  if(length(valid_clusters) == 0) {
+    
+    return(list(
+      agents = agents,
+      tribes = tribes
+    ))
+  }
+  
+  next_tribe_id <-
+    max(tribes$tribe) + 1
+  
+  for(cl in valid_clusters) {
+    
+    members <-
+      outsiders$id[
+        outsiders$cluster == cl
+      ]
+    
+    agents$tribe[
+      agents$id %in% members
+    ] <- next_tribe_id
+    
+    tribes <- rbind(
+      tribes,
+      
+      data.frame(
+        tribe = next_tribe_id,
+        
+        e = runif(
+          1,
+          0.60,
+          0.90
+        ),
+        
+        C = runif(
+          1,
+          0.8,
+          1.2
+        )
+      )
+    )
+    
+    next_tribe_id <-
+      next_tribe_id + 1
+  }
+  
+  return(list(
+    agents = agents,
+    tribes = tribes
+  ))
+}
+
+# ------------------------------------------------------------
+# Merge dynamics
+# ------------------------------------------------------------
+
+merge_tribes <- function(
+    agents,
+    tribes,
+    stats
+) {
+  
+  tribe_ids <- stats$tribe
+  
+  if(length(tribe_ids) < 2) {
+    
+    return(list(
+      agents = agents,
+      tribes = tribes
+    ))
+  }
+  
+  merged <- c()
+  
+  for(i in 1:(length(tribe_ids)-1)) {
+    
+    for(j in (i+1):length(tribe_ids)) {
+      
+      A <- tribe_ids[i]
+      B <- tribe_ids[j]
+      
+      if(A %in% merged ||
+         B %in% merged)
+        next
+      
+      rowA <- stats %>%
+        filter(tribe == A) %>%
+        slice(1)
+      
+      rowB <- stats %>%
+        filter(tribe == B) %>%
+        slice(1)
+      
+      meanA <- rowA$mean_x
+      meanB <- rowB$mean_x
+      
+      eA <- rowA$e
+      eB <- rowB$e
+      
+      lowerA <- meanA - eA
+      upperA <- meanA + eA
+      
+      lowerB <- meanB - eB
+      upperB <- meanB + eB
+      
+      overlap <- max(
+        0,
+        
+        min(upperA, upperB) -
+          max(lowerA, lowerB)
+      )
+      
+      widthA <- 2 * eA
+      widthB <- 2 * eB
+      
+      overlap_ratio <-
+        overlap /
+        min(widthA, widthB)
+      
+      contained <-
+        (
+          lowerA <= lowerB &&
+            upperA >= upperB
+        ) ||
+        (
+          lowerB <= lowerA &&
+            upperB >= upperA
+        )
+      
+      distance <-
+        abs(meanA - meanB)
+      
+      if(
+        (
+          overlap_ratio >
+          merge_threshold
+        ) ||
+        
+        contained
+      ) {
+        
+        if(distance < 1.2) {
+          
+          agents$tribe[
+            agents$tribe == B
+          ] <- A
+          
+          tribes$e[
+            tribes$tribe == A
+          ] <- mean(c(eA,eB))
+          
+          tribes <- tribes %>%
+            filter(tribe != B)
+          
+          merged <- c(
+            merged,
+            B
+          )
+          
+          cat(
+            "MERGE:",
+            A,
+            "<-",
+            B,
+            "\n"
+          )
+        }
+      }
+    }
+  }
+  
+  return(list(
+    agents = agents,
+    tribes = tribes
+  ))
+}
+
+# ------------------------------------------------------------
+# Purity spiral dynamics
+# ------------------------------------------------------------
+
+purity_spiral_step <- function(
+    stats,
+    tribes
+) {
+  
+  tribes <- left_join(
+    tribes,
+    
+    stats %>%
+      select(
+        tribe,
+        delta,
+        N
+      ),
+    
+    by = "tribe"
+  )
+  
+  tribes$delta[
+    is.na(tribes$delta)
+  ] <- 0
+  
+  tribes$N[
+    is.na(tribes$N)
+  ] <- 1
+  
+  tribes$delta <-
+    as.numeric(tribes$delta)
+  
+  tribes$N <-
+    as.numeric(tribes$N)
+  
+  tribes$e <-
+    as.numeric(tribes$e)
+  
+  # key dynamics
+  tribes$e <-
+    tribes$e -
+    k_e * tribes$delta +
+    k_r * (
+      1 / (
+        tribes$e *
+          sqrt(tribes$N)
+      )
+    )
+  
+  tribes$delta <- NULL
+  tribes$N <- NULL
+  
+  return(tribes)
+}
+
+# ------------------------------------------------------------
+# Remove extinct tribes
+# ------------------------------------------------------------
+
+remove_dead_tribes <- function(
+    agents,
+    tribes
+) {
+  
+  alive <-
+    unique(
+      agents$tribe[
+        !is.na(agents$tribe)
+      ]
+    )
+  
+  tribes <- tribes %>%
+    filter(tribe %in% alive)
+  
+  return(tribes)
+}
+
+# ============================================================
+# 5. STORAGE
+# ============================================================
+
+history_agents <- list()
+history_tribes <- list()
+
+# ============================================================
+# 6. MAIN LOOP
+# ============================================================
+
+for(step in 1:n_steps) {
+  
+  # tribe statistics
+  stats <- compute_tribe_stats(
+    agents,
+    tribes
+  )
+  
+  # internal alignment
+  agents <- alignment_step(
+    agents,
+    stats
+  )
+  
+  # external diffusion
+  agents <- external_diffusion_step(
+    agents,
+    stats
+  )
+  
+  # continuous drift
+  agents <- noise_step(agents)
+  
+  # periodic shock
+  agents <- shock_event(
+    agents,
+    step
+  )
+  
+  # cleanup
+  agents$x[
+    is.na(agents$x)
+  ] <- 0
+  
+  # recompute
+  stats <- compute_tribe_stats(
+    agents,
+    tribes
+  )
+  
+  # alienation
+  agents <- alienation_step(
+    agents,
+    stats
+  )
+  
+  # emigration
+  agents <- emigration_step(
+    agents
+  )
+  
+  # new tribe formation
+  result <- create_new_tribes(
+    agents,
+    tribes
+  )
+  
+  agents <- result$agents
+  tribes <- result$tribes
+  
+  # recompute
+  stats <- compute_tribe_stats(
+    agents,
+    tribes
+  )
+  
+  # merge dynamics
+  merge_result <- merge_tribes(
+    agents,
+    tribes,
+    stats
+  )
+  
+  agents <- merge_result$agents
+  tribes <- merge_result$tribes
+  
+  # recompute
+  stats <- compute_tribe_stats(
+    agents,
+    tribes
+  )
+  
+  # purity spiral
+  tribes <- purity_spiral_step(
+    stats,
+    tribes
+  )
+  
+  # extinction cleanup
+  tribes <- remove_dead_tribes(
+    agents,
+    tribes
+  )
+  
+  # save history
+  agents$step <- step
+  stats$step <- step
+  
+  history_agents[[step]] <- agents
+  history_tribes[[step]] <- stats
+  
+  cat(
+    "STEP:", step,
+    "| Tribes:", nrow(stats),
+    "| Mean delta:",
+    round(mean(stats$delta),4),
+    "\n"
+  )
+}
+
+# ============================================================
+# 7. COMBINE HISTORY
+# ============================================================
+
+agents_history <-
+  bind_rows(history_agents)
+
+tribe_history <-
+  bind_rows(history_tribes)
+
+# ============================================================
+# 8. VISUALIZATION
+# ============================================================
+
+# Population dynamics
+
+p1 <- ggplot(
+  tribe_history,
+  aes(
+    step,
+    N,
+    color = factor(tribe)
+  )
+) +
+  geom_line(size = 1) +
+  theme_minimal() +
+  labs(
+    title = "Tribe Population Dynamics",
+    color = "Tribe"
+  )
+
+print(p1)
+
+# Tolerance dynamics
+
+p2 <- ggplot(
+  tribe_history,
+  aes(
+    step,
+    e,
+    color = factor(tribe)
+  )
+) +
+  geom_line(size = 1) +
+  theme_minimal() +
+  labs(
+    title = "Tolerance Radius Dynamics",
+    color = "Tribe"
+  )
+
+print(p2)
+
+# Alienation dynamics
+
+p3 <- ggplot(
+  tribe_history,
+  aes(
+    step,
+    delta,
+    color = factor(tribe)
+  )
+) +
+  geom_line(size = 1) +
+  theme_minimal() +
+  labs(
+    title = "Alienation Dynamics",
+    color = "Tribe"
+  )
+
+print(p3)
+
+# Final normative distribution
+
+final_agents <-
+  agents_history %>%
+  filter(
+    step == max(step)
+  )
+
+p4 <- ggplot(
+  final_agents,
+  aes(
+    x,
+    fill = factor(tribe)
+  )
+) +
+  geom_density(alpha = 0.35) +
+  theme_minimal() +
+  labs(
+    title = "Final Normative Distribution",
+    fill = "Tribe"
+  )
+
+print(p4)
+
+# ============================================================
+# 9. FINAL STATS
+# ============================================================
+
+final_stats <-
+  tribe_history %>%
+  filter(
+    step == max(step)
+  )
+
+print(final_stats)
+
+# ============================================================
+# END
+# ============================================================
